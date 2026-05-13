@@ -2,6 +2,7 @@
 
 import { createSessionAndUpdateCookie, createSessionForIdpAndUpdateCookie } from "@/lib/server/cookie";
 import { addHumanUser, addIDPLink, getLoginSettings, getUserByID, listAuthenticationMethodTypes } from "@/lib/zitadel";
+import { Code, ConnectError } from "@connectrpc/connect";
 import { create } from "@zitadel/client";
 import { Factors } from "@zitadel/proto/zitadel/session/v2/session_pb";
 import { ChecksJson, ChecksSchema } from "@zitadel/proto/zitadel/session/v2/session_service_pb";
@@ -12,6 +13,28 @@ import { completeFlowOrGetUrl } from "../client";
 import { getOrSetFingerprintId } from "../fingerprint";
 import { getServiceConfig } from "../service-url";
 import { checkEmailVerification, checkMFAFactors } from "../verify-helper";
+
+// Backoff delays between getUserByID retries. The number of entries determines
+// the total number of retries after the initial attempt; values are milliseconds.
+// Exported for tests.
+export const GET_USER_BY_ID_RETRY_DELAYS_MS = [50, 150] as const;
+
+async function getUserByIDWithRetry(serviceConfig: Parameters<typeof getUserByID>[0]["serviceConfig"], userId: string) {
+  for (let attempt = 0; ; attempt++) {
+    try {
+      return await getUserByID({ serviceConfig, userId });
+    } catch (err) {
+      // Only NotFound is consistent with projection lag right after
+      // AddHumanUser; anything else (Unauthenticated, Unavailable, transport
+      // errors, ...) must propagate so the caller can react appropriately.
+      const isNotFound = err instanceof ConnectError && err.code === Code.NotFound;
+      if (!isNotFound || attempt >= GET_USER_BY_ID_RETRY_DELAYS_MS.length) {
+        throw err;
+      }
+      await new Promise((resolve) => setTimeout(resolve, GET_USER_BY_ID_RETRY_DELAYS_MS[attempt]));
+    }
+  }
+}
 
 type RegisterUserCommand = {
   email: string;
@@ -112,9 +135,15 @@ export async function registerUser(
 
     return { redirect: "/passkey/set?" + params };
   } else {
-    const userResponse = await getUserByID({ serviceConfig, userId: session?.factors?.user?.id });
+    // Retry getUserByID to ride out projection eventual consistency. AddHumanUser
+    // writes events that the server then projects into the read model; some
+    // hosted database setups (e.g. Neon PostgreSQL) can briefly serve the
+    // following read before the projection is up to date, which surfaces here as
+    // a NotFound gRPC error. We only retry on NotFound; every other error is
+    // surfaced unchanged.
+    const userResponse = await getUserByIDWithRetry(serviceConfig, session.factors.user.id);
 
-    if (!userResponse.user) {
+    if (!userResponse?.user) {
       return { error: t("errors.userNotFound") };
     }
 
