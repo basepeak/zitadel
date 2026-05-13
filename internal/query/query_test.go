@@ -1,7 +1,9 @@
 package query
 
 import (
+	"context"
 	"database/sql"
+	"errors"
 	"testing"
 	"time"
 
@@ -67,4 +69,41 @@ from table;`
 	want := "select foo, bar from table;"
 	cleanStaticQueries(&query)
 	assert.Equal(t, want, query)
+}
+
+// Test_triggerBatchContext_detachesCancellation verifies that the trigger
+// context survives cancellation of the parent request context. This is the
+// core invariant behind the fix for the registration projection race
+// (issue #11912): if the request handler's ctx is canceled while another
+// goroutine holds the projection's in-process lock, the trigger must not
+// abort, or the subsequent read will miss the just-written event.
+func Test_triggerBatchContext_detachesCancellation(t *testing.T) {
+	parent, cancel := context.WithCancel(context.Background())
+	triggerCtx, triggerCancel := triggerBatchContext(parent)
+	defer triggerCancel()
+
+	cancel()
+
+	if err := parent.Err(); !errors.Is(err, context.Canceled) {
+		t.Fatalf("parent context should be canceled, got: %v", err)
+	}
+	if err := triggerCtx.Err(); err != nil {
+		t.Fatalf("trigger context must not inherit parent cancellation, got: %v", err)
+	}
+}
+
+// Test_triggerBatchContext_hasDeadline guards against an unbounded wait if a
+// projection is stuck while we have detached from the caller's deadline.
+func Test_triggerBatchContext_hasDeadline(t *testing.T) {
+	triggerCtx, cancel := triggerBatchContext(context.Background())
+	defer cancel()
+
+	deadline, ok := triggerCtx.Deadline()
+	if !ok {
+		t.Fatal("trigger context must have a deadline")
+	}
+	remaining := time.Until(deadline)
+	if remaining <= 0 || remaining > triggerBatchTimeout {
+		t.Fatalf("deadline must be within (0, %s], got %s", triggerBatchTimeout, remaining)
+	}
 }

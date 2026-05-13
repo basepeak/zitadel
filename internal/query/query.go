@@ -135,22 +135,51 @@ func init() {
 	)
 }
 
-// triggerBatch calls Trigger on every handler in a separate Go routine.
-// The returned context is the context returned by the Trigger that finishes last.
+// triggerBatchTimeout caps how long triggerBatch will wait for projections to
+// catch up before giving up. Because triggerBatch detaches cancellation (see
+// triggerBatchContext), this prevents a wedged projection or lock contention
+// from blocking a request handler indefinitely.
+const triggerBatchTimeout = 30 * time.Second
+
+// triggerBatchContext returns a context for projection triggers that is
+// detached from the caller's cancellation (via context.WithoutCancel) and
+// capped at triggerBatchTimeout.
+//
+// Detaching from the caller's cancellation is deliberate: handler.Trigger with
+// WithAwaitRunning() blocks on an in-process lock when another goroutine is
+// already running the projection (typically the background subscription
+// handler, which does not pass WithAwaitRunning). The await uses a select on
+// ctx.Done(), so if the caller's request context is canceled before the
+// running trigger releases the lock, Trigger returns immediately without
+// populating the projection. The subsequent read then misses the just-written
+// event. Running with a fresh, time-bounded context lets the trigger complete
+// even if the originating request was canceled, while still avoiding an
+// unbounded wait if the projection itself is stuck.
+func triggerBatchContext(ctx context.Context) (context.Context, context.CancelFunc) {
+	return context.WithTimeout(context.WithoutCancel(ctx), triggerBatchTimeout)
+}
+
+// triggerBatch calls Trigger on every handler in a separate Go routine and
+// waits for all of them to finish.
 func triggerBatch(ctx context.Context, handlers ...*handler.Handler) {
+	triggerCtx, cancel := triggerBatchContext(ctx)
+	defer cancel()
+
 	var wg sync.WaitGroup
 	wg.Add(len(handlers))
 
 	for _, h := range handlers {
 		go func(ctx context.Context, h *handler.Handler) {
+			defer wg.Done()
 			name := h.ProjectionName()
 			_, traceSpan := tracing.NewNamedSpan(ctx, fmt.Sprintf("Trigger%s", name))
 			_, err := h.Trigger(ctx, handler.WithAwaitRunning())
-			logging.OnError(err).WithField("projection", name).Debug("trigger failed")
+			// Trigger failures matter operationally: callers rely on the
+			// projection being current, so log at Warn so they show up in
+			// production observability.
+			logging.OnError(err).WithField("projection", name).Warn("trigger failed")
 			traceSpan.EndWithError(err)
-
-			wg.Done()
-		}(ctx, h)
+		}(triggerCtx, h)
 	}
 
 	wg.Wait()
